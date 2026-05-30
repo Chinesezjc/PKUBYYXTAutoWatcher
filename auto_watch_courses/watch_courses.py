@@ -13,6 +13,33 @@ from . import colors
 SERVER_URL = "http://127.0.0.1:5000"
 PROGRESS_FILE = "watch_progress.json"
 
+VIDEO_CONTEXT_JS = r'''
+    function findVideoContext(doc) {
+        var videos = doc.querySelectorAll('video');
+        if (videos.length > 0) {
+            return { video: videos[0], doc: doc };
+        }
+
+        var frames = doc.querySelectorAll('iframe');
+        for (var i = 0; i < frames.length; i++) {
+            try {
+                var frameDoc = frames[i].contentDocument ||
+                    (frames[i].contentWindow && frames[i].contentWindow.document);
+                if (frameDoc) {
+                    var found = findVideoContext(frameDoc);
+                    if (found) {
+                        return found;
+                    }
+                }
+            } catch (e) {
+                // Cross-origin frames cannot be inspected from page JavaScript.
+            }
+        }
+
+        return null;
+    }
+'''
+
 def random_delay(min_sec=0.5, max_sec=2.0):
     """随机延迟，模拟人类操作"""
     delay = random.uniform(min_sec, max_sec)
@@ -79,6 +106,148 @@ class CourseWatcher:
             colors.print_error(f"[错误] 命令执行失败: {e}")
             return None
 
+    def get_video_info(self):
+        """获取当前页面或同源 iframe 内的视频状态"""
+        result = self.send_command('execute_script', {
+            'script': VIDEO_CONTEXT_JS + r'''
+                var ctx = findVideoContext(document);
+                var info = {
+                    found: false,
+                    readyState: document.readyState,
+                    url: window.location.href,
+                    title: document.title,
+                    iframeCount: document.querySelectorAll('iframe').length,
+                    bodyText: ((document.body && document.body.innerText) || '').slice(0, 200)
+                };
+
+                if (!ctx || !ctx.video) {
+                    return info;
+                }
+
+                var video = ctx.video;
+                return Object.assign(info, {
+                    found: true,
+                    duration: Number.isFinite(video.duration) ? video.duration : 0,
+                    currentTime: video.currentTime || 0,
+                    paused: video.paused,
+                    videoReadyState: video.readyState,
+                    inFrame: ctx.doc !== document
+                });
+            '''
+        })
+
+        if not result:
+            return None
+        return result.get('data', {}).get('result', {})
+
+    def wait_for_video_info(self, timeout=60):
+        """等待视频元素和时长加载完成"""
+        colors.print_info("等待视频元素加载...")
+        deadline = time.time() + timeout
+        last_info = None
+
+        while time.time() < deadline:
+            info = self.get_video_info()
+            if info:
+                last_info = info
+                if info.get('found') and info.get('duration', 0) > 0:
+                    return info
+            time.sleep(1.5)
+
+        # 保存失败现场，便于下一次定位页面结构。
+        self.send_command('sleep', {'seconds': 0})
+        colors.print_error("✗ 未找到可播放的视频元素")
+        if last_info:
+            colors.print_info(
+                f"页面状态: readyState={last_info.get('readyState')}, "
+                f"iframe={last_info.get('iframeCount')}, url={last_info.get('url')}"
+            )
+        return None
+
+    def play_video(self):
+        """点击播放器按钮，找不到按钮时直接调用 video.play()"""
+        # 浏览器常把 JS click/video.play() 视为非真实用户手势；先用 Selenium 点击主页面按钮。
+        for selector in [
+            '.xgplayer-start',
+            '.xgplayer-play',
+            '.xgplayer-icon-play',
+            '.vjs-big-play-button',
+            '.vjs-play-control',
+            '.plyr__control[data-plyr="play"]',
+            'button[aria-label*="播放"]',
+            'button[title*="播放"]',
+        ]:
+            result = self.send_command('find', {'selector': selector})
+            if result and result.get('data', {}).get('count', 0) > 0:
+                click_result = self.send_command('click', {'index': 0})
+                if click_result:
+                    return click_result
+
+        # iframe 或特殊播放器再退回到页面脚本处理。
+        return self.send_command('execute_script', {
+            'script': VIDEO_CONTEXT_JS + r'''
+                var ctx = findVideoContext(document);
+                if (!ctx || !ctx.video) {
+                    return 'Video not found';
+                }
+
+                try {
+                    Object.defineProperty(ctx.doc, 'hidden', {
+                        get: function() { return false; },
+                        configurable: true
+                    });
+                    Object.defineProperty(ctx.doc, 'visibilityState', {
+                        get: function() { return 'visible'; },
+                        configurable: true
+                    });
+                } catch (e) {}
+
+                var startBtn = ctx.doc.querySelector(
+                    '.xgplayer-start, .xgplayer-play, .xgplayer-icon-play, ' +
+                    '.vjs-big-play-button, .vjs-play-control, ' +
+                    '.plyr__control[data-plyr="play"], ' +
+                    'button[aria-label*="播放"], button[title*="播放"]'
+                );
+                if (startBtn) {
+                    startBtn.click();
+                    return 'Clicked play button';
+                }
+
+                try {
+                    ctx.video.play();
+                    return 'Called video.play()';
+                } catch (e) {
+                    return 'Play failed: ' + e.message;
+                }
+            '''
+        })
+
+    def wait_for_viewer_ready(self, timeout=15):
+        """等待课程窗口跳转到带参数的 viewer 页面，而不是空壳 /c/pc/viewer"""
+        deadline = time.time() + timeout
+        last_page = None
+
+        while time.time() < deadline:
+            page = self.send_command('page_info', {})
+            if page:
+                data = page.get('data', {})
+                last_page = data
+                url = data.get('url', '') or ''
+                if 'section_guid=' in url or 'module_id=' in url or 'project_id=' in url:
+                    return data
+
+            info = self.get_video_info()
+            if info and info.get('found'):
+                return {
+                    'url': info.get('url', ''),
+                    'title': info.get('title', ''),
+                    'source_length': None,
+                }
+
+            time.sleep(1)
+
+        return last_page
+
     def get_course_list(self):
         """获取课程列表"""
         colors.print_step("正在获取课程列表...")
@@ -130,63 +299,61 @@ class CourseWatcher:
 
         return courses
 
-    def watch_video(self, course):
+    def watch_video(self, course, total_courses=None):
         """观看单个视频"""
         course_num = self.progress['current_course'] + 1
-        colors.print_info(f"📺  开始观看第 {course_num}/10 讲")
+        total_label = total_courses if total_courses is not None else "?"
+        colors.print_info(f"📺  开始观看第 {course_num}/{total_label} 讲")
         colors.print_info(f"📺  {course.get('title', '')}")
         colors.print_info(f"⏱️  视频时长: {course.get('duration', '')}")
-        colors.print_info("正在打开视频...")
-        result = self.send_command('execute_script', {
-            'script': f'''
-                var nodes = document.querySelectorAll('.el-tree-node .el-tree-node__content');
-                if (nodes[{course['nodeIndex']}]) {{
-                    nodes[{course['nodeIndex']}].click();
-                    return 'Clicked';
-                }}
-                return 'Not found';
-            '''
-        })
+        viewer_page = None
+        for attempt in range(2):
+            colors.print_info("正在打开视频..." if attempt == 0 else "正在重新打开视频...")
+            result = self.send_command('execute_script', {
+                'script': f'''
+                    var nodes = document.querySelectorAll('.el-tree-node .el-tree-node__content');
+                    if (nodes[{course['nodeIndex']}]) {{
+                        nodes[{course['nodeIndex']}].click();
+                        return 'Clicked';
+                    }}
+                    return 'Not found';
+                '''
+            })
 
-        if not result:
-            colors.print_error("✗ 点击视频失败")
+            if not result:
+                colors.print_error("✗ 点击视频失败")
+                return False
+
+            random_delay(0.5, 1.2)
+
+            # 切换到视频播放窗口
+            result = self.send_command('switch_window', {'index': -1})
+
+            if not result:
+                colors.print_error("✗ 切换窗口失败")
+                return False
+
+            random_delay(1, 2)
+
+            viewer_page = self.wait_for_viewer_ready()
+            viewer_url = (viewer_page or {}).get('url', '') or ''
+            if 'section_guid=' in viewer_url or 'module_id=' in viewer_url or 'project_id=' in viewer_url:
+                break
+
+            video_probe = self.get_video_info()
+            if video_probe and video_probe.get('found'):
+                break
+
+            colors.print_warning(f"课程页未加载完整，当前页面: {viewer_url or '未知'}")
+            self.send_command('close_window', {})
+            random_delay(0.8, 1.5)
+        else:
+            colors.print_error("✗ 视频页面未正确打开")
             return False
-
-        random_delay(0.5, 1.2)
-
-        # 切换到视频播放窗口
-        result = self.send_command('switch_window', {'index': -1})
-
-        if not result:
-            colors.print_error("✗ 切换窗口失败")
-            return False
-
-        random_delay(2, 4)
 
         # 获取视频信息
-        result = self.send_command('execute_script', {
-            'script': '''
-                var videos = document.querySelectorAll('video');
-                if (videos.length > 0) {
-                    return {
-                        found: true,
-                        duration: videos[0].duration,
-                        currentTime: videos[0].currentTime,
-                        paused: videos[0].paused
-                    };
-                }
-                return {found: false};
-            '''
-        })
-
-        if not result:
-            colors.print_error("✗ 获取视频信息失败")
-            return False
-
-        video_info = result.get('data', {}).get('result', {})
-
-        if not video_info.get('found'):
-            colors.print_error("✗ 未找到视频元素")
+        video_info = self.wait_for_video_info()
+        if not video_info:
             return False
 
         duration = video_info.get('duration', 0)
@@ -194,30 +361,16 @@ class CourseWatcher:
 
         # 开始播放视频（使用JavaScript点击播放按钮，避免元素不可交互问题）
         if video_info.get('paused', True):
-            # 先注入反后台暂停脚本
-            self.send_command('execute_script', {
-                'script': '''
-                    Object.defineProperty(document, 'hidden', { get: () => false });
-                    Object.defineProperty(document, 'visibilityState', { get: () => 'visible' });
-                '''
-            })
-            # 用JavaScript点击播放按钮（不受元素可见性影响）
-            self.send_command('execute_script', {
-                'script': '''
-                    var startBtn = document.querySelector('.xgplayer-start');
-                    if (startBtn) {
-                        startBtn.click();
-                        return 'Clicked play button';
-                    }
-                    return 'Play button not found';
-                '''
-            })
+            self.play_video()
             random_delay(0.5, 1.5)
 
         # 启动保持活跃的定时器
         self.send_command('execute_script', {
-            'script': '''
+            'script': VIDEO_CONTEXT_JS + r'''
                 // 每5秒模拟一次用户活动
+                if (window.keepActiveInterval) {
+                    clearInterval(window.keepActiveInterval);
+                }
                 window.keepActiveInterval = setInterval(function() {
                     // 模拟鼠标移动
                     window.dispatchEvent(new MouseEvent('mousemove', {
@@ -227,15 +380,29 @@ class CourseWatcher:
                     }));
 
                     // 触发页面可见性检查
-                    Object.defineProperty(document, 'hidden', { get: () => false });
+                    try {
+                        Object.defineProperty(document, 'hidden', {
+                            get: function() { return false; },
+                            configurable: true
+                        });
+                    } catch (e) {}
 
                     // 检查视频是否暂停，如果是则点击播放按钮
-                    var videos = document.querySelectorAll('video');
-                    if (videos.length > 0 && videos[0].paused) {
+                    var ctx = findVideoContext(document);
+                    if (ctx && ctx.video && ctx.video.paused) {
                         console.log('Video was paused, clicking play button...');
-                        var startBtn = document.querySelector('.xgplayer-start');
+                        var startBtn = ctx.doc.querySelector(
+                            '.xgplayer-start, .xgplayer-play, .xgplayer-icon-play, ' +
+                            '.vjs-big-play-button, .vjs-play-control, ' +
+                            '.plyr__control[data-plyr="play"], ' +
+                            'button[aria-label*="播放"], button[title*="播放"]'
+                        );
                         if (startBtn) {
                             startBtn.click();
+                        } else {
+                            try {
+                                ctx.video.play();
+                            } catch (e) {}
                         }
                     }
                 }, 5000);
@@ -260,12 +427,13 @@ class CourseWatcher:
 
             # 检查播放进度
             result = self.send_command('execute_script', {
-                'script': '''
-                    var videos = document.querySelectorAll('video');
-                    if (videos.length > 0) {
+                'script': VIDEO_CONTEXT_JS + r'''
+                    var ctx = findVideoContext(document);
+                    if (ctx && ctx.video) {
                         return {
-                            currentTime: videos[0].currentTime,
-                            paused: videos[0].paused
+                            currentTime: ctx.video.currentTime || 0,
+                            duration: Number.isFinite(ctx.video.duration) ? ctx.video.duration : 0,
+                            paused: ctx.video.paused
                         };
                     }
                     return null;
@@ -280,10 +448,7 @@ class CourseWatcher:
 
                     # 如果视频暂停了，尝试继续播放
                     if is_paused:
-                        # 使用Selenium点击播放按钮
-                        result = self.send_command('find', {'selector': '.xgplayer-start'})
-                        if result and result['data']['count'] > 0:
-                            self.send_command('click', {'index': 0})
+                        self.play_video()
 
                     remaining = total_seconds - current_time
 
@@ -346,7 +511,7 @@ class CourseWatcher:
 
             # 从当前进度开始观看
             for i in range(start_course, len(courses)):
-                success = self.watch_video(courses[i])
+                success = self.watch_video(courses[i], len(courses))
 
                 if not success:
                     colors.print_error(f"[错误] 第 {i+1} 讲观看失败")

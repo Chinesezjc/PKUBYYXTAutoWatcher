@@ -99,4 +99,10 @@ python auto_watch_courses/selenium_client.py js "return document.title"  # 执�
 
 ---
 
+## 致谢 / Credits
+
+本项目基于 [xjsongphy/Ten_Talks_on_New_Era_Workers](https://github.com/xjsongphy/Ten_Talks_on_New_Era_Workers) 修改。
+
+---
+
 仅供学习研究使用。

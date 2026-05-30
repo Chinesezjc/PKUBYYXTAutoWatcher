@@ -33,20 +33,26 @@ def stop_server():
 def start_server():
     """启动Selenium服务器"""
     server_script = os.path.join(os.path.dirname(__file__), 'selenium_server.py')
-    subprocess.Popen(
+    creationflags = subprocess.CREATE_NEW_CONSOLE if os.name == 'nt' else 0
+    process = subprocess.Popen(
         [sys.executable, server_script],
         cwd=os.getcwd(),
-        creationflags=subprocess.CREATE_NEW_CONSOLE
+        creationflags=creationflags
     )
-    colors.print_info("服务器正在启动，请等待5秒...")
-    time.sleep(5)
 
-    if check_server_running():
-        colors.print_success("服务器启动成功")
-        return True
-    else:
-        colors.print_error("✗ 服务器启动失败")
-        return False
+    colors.print_info("服务器正在启动，请等待...")
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        if process.poll() is not None:
+            colors.print_error(f"✗ 服务器进程已退出，退出码: {process.returncode}")
+            return False
+        if check_server_running():
+            colors.print_success("服务器启动成功")
+            return True
+        time.sleep(0.5)
+
+    colors.print_error("✗ 服务器启动超时，请查看 server_log.txt")
+    return False
 
 def main():
     colors.print_info("云学堂网课自动观看工具")

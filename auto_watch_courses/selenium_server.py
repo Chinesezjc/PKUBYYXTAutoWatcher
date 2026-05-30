@@ -10,6 +10,7 @@ from flask import Flask, request, jsonify
 from selenium import webdriver
 from selenium.webdriver.common.by import By
 from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.edge.options import Options as EdgeOptions
 app = Flask(__name__)
 
 # 全局浏览器实例
@@ -41,24 +42,71 @@ def init_browser():
     global driver
     if driver is None:
         log("正在初始化浏览器...")
-        chrome_options = Options()
-        chrome_options.add_argument('--no-sandbox')
-        chrome_options.add_argument('--disable-dev-shm-usage')
-        chrome_options.add_argument('--disable-blink-features=AutomationControlled')
-        # 浏览器级别静音（不触碰播放器音量键）
-        chrome_options.add_argument('--mute-audio')
-        # 添加反后台检测参数
-        chrome_options.add_argument('--disable-backgrounding-occluded-windows')
-        chrome_options.add_argument('--disable-background-timer-throttling')
-        chrome_options.add_argument('--disable-backgrounding-renderer')
-        chrome_options.add_argument('--disable-renderer-backgrounding')
-        # 防止窗口弹到前面
-        chrome_options.add_argument('--no-first-run')
-        chrome_options.add_argument('--no-default-browser-check')
-        chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
-        chrome_options.add_experimental_option('useAutomationExtension', False)
+        browser_errors = []
 
-        driver = webdriver.Chrome(options=chrome_options)
+        chrome_paths = [
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
+        ]
+        chrome_path = next((path for path in chrome_paths if os.path.exists(path)), None)
+
+        if chrome_path:
+            try:
+                chrome_options = Options()
+                chrome_options.binary_location = chrome_path
+                chrome_options.add_argument('--no-sandbox')
+                chrome_options.add_argument('--disable-dev-shm-usage')
+                chrome_options.add_argument('--disable-blink-features=AutomationControlled')
+                # 浏览器级别静音（不触碰播放器音量键）
+                chrome_options.add_argument('--mute-audio')
+                # 添加反后台检测参数
+                chrome_options.add_argument('--disable-backgrounding-occluded-windows')
+                chrome_options.add_argument('--disable-background-timer-throttling')
+                chrome_options.add_argument('--disable-backgrounding-renderer')
+                chrome_options.add_argument('--disable-renderer-backgrounding')
+                # 防止窗口弹到前面
+                chrome_options.add_argument('--no-first-run')
+                chrome_options.add_argument('--no-default-browser-check')
+                chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
+                chrome_options.add_experimental_option('useAutomationExtension', False)
+
+                driver = webdriver.Chrome(options=chrome_options)
+                log(f"已使用 Chrome 启动浏览器: {chrome_path}")
+            except Exception as e:
+                browser_errors.append(f"Chrome 启动失败: {e}")
+
+        if driver is None:
+            edge_paths = [
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+                os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\Edge\Application\msedge.exe"),
+            ]
+            edge_path = next((path for path in edge_paths if os.path.exists(path)), None)
+            if edge_path:
+                try:
+                    edge_options = EdgeOptions()
+                    edge_options.binary_location = edge_path
+                    edge_options.add_argument('--no-sandbox')
+                    edge_options.add_argument('--disable-dev-shm-usage')
+                    edge_options.add_argument('--disable-blink-features=AutomationControlled')
+                    edge_options.add_argument('--mute-audio')
+                    edge_options.add_argument('--disable-backgrounding-occluded-windows')
+                    edge_options.add_argument('--disable-background-timer-throttling')
+                    edge_options.add_argument('--disable-backgrounding-renderer')
+                    edge_options.add_argument('--disable-renderer-backgrounding')
+                    edge_options.add_argument('--no-first-run')
+                    edge_options.add_argument('--no-default-browser-check')
+                    edge_options.add_experimental_option("excludeSwitches", ["enable-automation"])
+                    edge_options.add_experimental_option('useAutomationExtension', False)
+
+                    driver = webdriver.Edge(options=edge_options)
+                    log(f"已使用 Edge 启动浏览器: {edge_path}")
+                except Exception as e:
+                    browser_errors.append(f"Edge 启动失败: {e}")
+
+        if driver is None:
+            raise RuntimeError("无法启动浏览器。 " + " | ".join(browser_errors or ["未找到 Chrome 或 Edge 可执行文件"]))
 
         # 让窗口失去焦点，不弹到前面
         driver.execute_script("window.blur();")
@@ -95,8 +143,7 @@ def status():
     """获取服务器状态"""
     return jsonify({
         'status': 'running',
-        'browser_active': driver is not None,
-        'current_url': driver.current_url if driver else None
+        'browser_active': driver is not None
     })
 
 @app.route('/init', methods=['POST'])
@@ -378,7 +425,7 @@ def main():
     log("Selenium控制服务器启动")
     log("访问 http://localhost:5000 来控制浏览器")
     log("可用端点: /status, /init, /execute, /quit, /shutdown")
-    app.run(host='127.0.0.1', port=5000, debug=False)
+    app.run(host='127.0.0.1', port=5000, debug=False, threaded=True, use_reloader=False)
 
 if __name__ == '__main__':
     main()

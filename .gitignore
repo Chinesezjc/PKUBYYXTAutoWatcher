@@ -36,8 +36,9 @@ env/
 *.swo
 *~
 
-# Project specific
+# Project specific - sensitive / auto-generated
 user.json
+url.md
 watch_progress.json
 server_log.txt
 page_html.txt
